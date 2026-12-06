@@ -117,6 +117,7 @@
 * [🤖 Webstudio AI](university/webstudio-ai.md)
 * [📤 Self-Hosting](university/self-hosting/README.md)
   * [▶️ Download](university/self-hosting/download.md)
+  * [▶️ Cloudflare Workers](university/self-hosting/cloudflare-workers.md)
   * [▶️ Cloudflare Pages](university/self-hosting/cloudflare-pages.md)
   * [▶️ GitHub Pages](university/self-hosting/github-pages.md)
   * [▶️ Netlify](university/self-hosting/netlify.md)
