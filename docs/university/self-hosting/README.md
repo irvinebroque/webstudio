@@ -221,6 +221,7 @@ page such as `about/index.html`.
 
 | Platform | Default behavior for a Webstudio static export |
 | --- | --- |
+| Cloudflare Workers | Redirects `/about` to `/about/` by default (`auto-trailing-slash`). Set `assets: { htmlHandling: "drop-trailing-slash" }` in [`cloudflare.config.ts`](https://developers.cloudflare.com/cf/projects/cloudflare-config/) to redirect `/about/` to `/about`. See [Cloudflare Workers HTML handling](https://developers.cloudflare.com/workers/static-assets/routing/advanced/html-handling/). |
 | Cloudflare Pages | Redirects `/about` to `/about/` for a generated `about/index.html` file. See [Cloudflare Pages serving behavior](https://developers.cloudflare.com/pages/configuration/serving-pages/). |
 | Netlify | Pretty URLs are enabled by default and normalize the generated page to `/about/`. Netlify applies this normalization before redirect rules, so a static redirect rule cannot change it to `/about`. See [Netlify redirect options](https://docs.netlify.com/manage/routing/redirects/redirect-options/). |
 | Vercel | Serves both `/about` and `/about/` unless the project sets `trailingSlash`. Set `"trailingSlash": false` in `vercel.json` to redirect `/about/` to `/about`. See [Vercel project configuration](https://vercel.com/docs/project-configuration/vercel-json#trailingslash). |
@@ -238,6 +239,10 @@ To run a project locally, you must run a simple local server. Use the command `n
 #### Platforms for static sites
 
 Here are the platforms we have documented:
+
+{% content-ref url="cloudflare-workers.md" %}
+[cloudflare-workers.md](cloudflare-workers.md)
+{% endcontent-ref %}
 
 {% content-ref url="cloudflare-pages.md" %}
 [cloudflare-pages.md](cloudflare-pages.md)
