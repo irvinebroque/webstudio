@@ -18,12 +18,12 @@ Cloudflare Workers serves generated directory index pages (such as `about/index.
 
 ### Prerequisites
 
-* Node.js 22.18 or later
+* The latest patch of a supported Node.js LTS release
 * Export your project as a static site using the [Download button in the Builder](./download.md) or the [Webstudio CLI](../cli.md) (`npx webstudio build --template ssg`)
 * Install the [`cf` CLI](https://developers.cloudflare.com/cf/):
 
 ```bash
-npm install --global cf
+npm install --global cf@latest
 ```
 
 ### Deploy with the `cf` CLI
@@ -39,19 +39,19 @@ If you downloaded a static site zip from the Builder:
 cf init .
 ```
 
-`cf init .` detects the static site and generates `cloudflare.config.ts`, `.assetsignore`, and `dev`/`build`/`deploy` scripts in `package.json`.
+`cf init .` detects the static site and generates `cloudflare.config.ts`, `.assetsignore`, and a `deploy` script in `package.json`. Keep the generated `.assetsignore` so that local dependencies and configuration files stay out of the published site.
 
-3. Preview the site locally:
+3. Check the static files without uploading them:
 
 ```bash
-cf dev
+cf deploy . --dry-run
 ```
 
 4. Sign in to Cloudflare (first time only) and deploy:
 
 ```bash
 cf auth login
-cf deploy
+cf deploy .
 ```
 
 #### Option 2: From a Webstudio CLI SSG export
@@ -59,7 +59,8 @@ cf deploy
 If you exported your project with the [Webstudio CLI](../cli.md) using the `ssg` template, build the static output first (`npm run build` outputs prerendered files to `./dist/client`) and deploy that directory directly:
 
 ```bash
-# 1. Sync and scaffold the SSG project
+# 1. Link the project (first time only), sync and scaffold the SSG project
+npx webstudio link
 npx webstudio sync
 npx webstudio build --template ssg
 
@@ -87,12 +88,12 @@ cf deploy ./dist/client
 
 You can deploy automatically on every push using [Workers Builds](https://developers.cloudflare.com/workers/ci-cd/builds/):
 
-1. Push your exported static site (or `ssg` project) to a GitHub or GitLab repository.
+1. Push your exported static site (or `ssg` project) to a GitHub or GitLab repository. For a Builder download, include the generated `.assetsignore`, `cloudflare.config.ts`, `package.json`, and lockfile.
 2. In the Cloudflare dashboard, go to **Workers & Pages** > **Create application** and select **GitHub** or **GitLab**.
 3. Select your repository. If your repository does not have a configuration file yet, Workers Builds can automatically detect and configure static projects.
 4. Configure the build and deploy commands:
-   * **Builder download configured with `cf init .`:** Leave the build command empty and set the deploy command to `npx cf deploy` (and preview command to `npx cf previews deploy`).
-   * **Webstudio CLI `--template ssg`:** Set the build command to `npm run build` and the deploy command to `npx cf deploy ./dist/client` (and preview command to `npx cf previews deploy ./dist/client`).
+   * **Builder download configured with `cf init .`:** Leave the build command empty and set the deploy command to `npx cf deploy .` (and preview command to `npx cf previews deploy .`).
+   * **Webstudio CLI `--template ssg`:** Set the build command to `npm run build` and the deploy command to `npx cf@latest deploy ./dist/client` (and preview command to `npx cf@latest previews deploy ./dist/client`).
 5. Select **Save and Deploy**.
 
 ### Optional: Customize URL trailing slashes and 404 pages
@@ -114,7 +115,7 @@ export default defineConfig({
 });
 ```
 
-If you are adding `cloudflare.config.ts` to a `--template ssg` project (without running `cf init .`), install `cf` as a devDependency (`npm install --save-dev cf`) so `cf/config` resolves and ensure `"type": "module"` is set in `package.json`. `cf deploy ./dist/client` reads `worker.name` and `worker.assets` from `cloudflare.config.ts` automatically.
+If you are adding `cloudflare.config.ts` to a `--template ssg` project (without running `cf init .`), install `cf` as a devDependency (`npm install --save-dev cf@latest`) so `cf/config` resolves. `cf deploy ./dist/client` reads `worker.name` and `worker.assets` from `cloudflare.config.ts` automatically.
 
 See [Cloudflare Workers Static Assets routing](https://developers.cloudflare.com/workers/static-assets/routing/) and the [`cf` CLI documentation](https://developers.cloudflare.com/cf/) for all available options.
 
