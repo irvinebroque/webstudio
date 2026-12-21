@@ -423,8 +423,8 @@ test("reports the Link constraint for Video inside a Div", () => {
 test("warns about unknown element tags without throwing", () => {
   const { instances, props } = renderData(
     <Body ws:id="body">
-      <ws.element ws:id="custom" ws:tag="custom-element">
-        <Paragraph>Custom element content</Paragraph>
+      <ws.element ws:id="unknown" ws:tag="unknowntag">
+        <Paragraph>Unknown element content</Paragraph>
       </ws.element>
     </Body>
   );
@@ -434,12 +434,12 @@ test("warns about unknown element tags without throwing", () => {
       ruleId: "html-content-model",
       severity: "warning",
       message:
-        "Placing <custom-element> element inside a <body> violates HTML spec.",
+        "Placing <unknowntag> element inside a <body> violates HTML spec.",
       location: {
         pageId: "marketedge",
         pageName: "MarketEdge",
         pagePath: "/marketedge",
-        instanceId: "custom",
+        instanceId: "unknown",
       },
     },
   ]);
@@ -566,4 +566,125 @@ test("includes Content Block source integrity checks in the audit pipeline", () 
       assetId: "missing-post",
     },
   });
+});
+
+test("integrates projectSettings custom code into pre-publish audit (valid, warnings, blocking errors, ignored inline JS)", () => {
+  const { instances, props } = renderData(<Body ws:id="body"></Body>);
+  const auditWithCode = (code: string) =>
+    runPrePublishAudit({
+      pages: createPages(marketEdgePage),
+      projectSettings: { meta: { code }, compiler: {} },
+      instances,
+      props,
+      dataSources: new Map(),
+      resources: new Map(),
+      assets: new Map(),
+      metas: componentMetas,
+    });
+
+  // Valid head markup and balanced <script> with invalid inline JS produce no findings.
+  expect(
+    auditWithCode(
+      '<meta name="theme-color" content="#fff"><style>body { color: red; }</style><script>const x = ;</script>'
+    )
+  ).toEqual([]);
+
+  // Non-blocking warnings (CSS syntax, bare CSS, non-head element) surface as warnings.
+  expect(auditWithCode("<style>body { color }</style>")).toEqual([
+    {
+      ruleId: "project-custom-code",
+      severity: "warning",
+      message: "Colon is expected",
+      location: {},
+    },
+  ]);
+  expect(auditWithCode("body { color: red; }")).toEqual([
+    {
+      ruleId: "bare-css-in-custom-code",
+      severity: "warning",
+      message:
+        "Custom code contains CSS outside a <style> tag. Wrap CSS in <style>...</style> so browsers apply it instead of rendering it as text.",
+      location: {},
+    },
+  ]);
+  expect(auditWithCode("<div><span>Not allowed in head</span></div>")).toEqual([
+    {
+      ruleId: "project-custom-code",
+      severity: "warning",
+      message: "Placing <div> element inside a <head> violates HTML spec.",
+      location: {},
+    },
+  ]);
+
+  // Structural HTML errors and >50,000 characters surface as blocking errors.
+  expect(auditWithCode("<style>body { color: red; }")).toEqual([
+    {
+      ruleId: "project-custom-code",
+      severity: "error",
+      message: "Entered HTML has a validation error.",
+      location: {},
+    },
+  ]);
+  expect(auditWithCode("a".repeat(50_001))).toEqual([
+    {
+      ruleId: "project-custom-code",
+      severity: "error",
+      message: "Custom code exceeds 50,000 characters.",
+      location: {},
+    },
+  ]);
+});
+
+test("validates legacy pages.meta.code when projectSettings is absent", () => {
+  const { instances, props } = renderData(<Body ws:id="body"></Body>);
+  const pages = createPages(marketEdgePage);
+  pages.meta = { code: "<style>body { color: red; }" };
+
+  const findings = runAudit({ pages, instances, props });
+
+  expect(findings).toHaveLength(1);
+  expect(findings[0]).toMatchObject({
+    ruleId: "project-custom-code",
+    severity: "error",
+    location: {},
+  });
+});
+
+test("allows valid autonomous custom elements and their children while flagging reserved or invalid names", () => {
+  const { instances, props } = renderData(
+    <Body ws:id="body">
+      <ws.element ws:tag="form">
+        <ws.element ws:tag="div">
+          <ws.element ws:tag="nc-auswahl" ws:id="valid-custom">
+            <ws.element ws:tag="button">Choose</ws.element>
+            <ws.element ws:tag="div">Details</ws.element>
+          </ws.element>
+        </ws.element>
+      </ws.element>
+      <ws.element ws:tag="p">
+        <ws.element ws:tag="my-badge" ws:id="phrasing-custom">
+          <ws.element ws:tag="div">Inline host child</ws.element>
+        </ws.element>
+      </ws.element>
+      <ws.element ws:tag="div">
+        <ws.element ws:tag="font-face" ws:id="reserved-font-face" />
+        <ws.element ws:tag="missing-glyph" ws:id="reserved-missing-glyph" />
+        <ws.element ws:tag="annotation-xml" ws:id="reserved-annotation-xml" />
+        <ws.element ws:tag="My-Element" ws:id="invalid-uppercase" />
+        <ws.element ws:tag="notatag" ws:id="invalid-no-hyphen" />
+      </ws.element>
+    </Body>
+  );
+
+  const findings = runAudit({ instances, props }).filter(
+    ({ ruleId }) => ruleId === "html-content-model"
+  );
+
+  expect(findings.map(({ location }) => location.instanceId)).toEqual([
+    "reserved-font-face",
+    "reserved-missing-glyph",
+    "reserved-annotation-xml",
+    "invalid-uppercase",
+    "invalid-no-hyphen",
+  ]);
 });

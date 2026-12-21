@@ -45,6 +45,7 @@ import {
   type Resource,
   type ResourceRequest,
 } from "@webstudio-is/sdk";
+import { PrePublishAuditError } from "@webstudio-is/project-build/runtime";
 import { generateRemixRoute, showAttribute } from "@webstudio-is/react-sdk";
 import { submitManagedForm } from "@webstudio-is/sdk-components-react";
 import {
@@ -2968,6 +2969,342 @@ sitemap.map((page) => page.path);`
     await expectGeneratedRedirectFallback("app/routes/$.tsx");
   });
 
+  const basicPageAuth = {
+    type: "basic" as const,
+    login: "me",
+    password: "secret",
+  };
+  const createProjectAuthMeta = (paths: string[]) => ({
+    auth: JSON.stringify({
+      version: 1,
+      routes: Object.fromEntries(
+        paths.map(
+          (path) =>
+            [
+              path,
+              { method: "basic", login: "me", password: "secret" },
+            ] as const
+        )
+      ),
+    }),
+  });
+  const createAuthPage = (
+    id: string,
+    name: string,
+    path: string,
+    rootInstanceId: string,
+    meta: Record<string, unknown> = {}
+  ) => ({
+    id,
+    name,
+    title: name,
+    path,
+    rootInstanceId,
+    meta,
+  });
+  const createBodyInstance = (
+    id: string,
+    text: string
+  ): [string, Omit<Instance, "type">] => [
+    id,
+    {
+      id,
+      component: elementComponent,
+      tag: "body",
+      children: [{ type: "text", value: text }],
+    },
+  ];
+  type AuthTestSiteOptions = {
+    securePage?: "protected" | "public" | "none";
+    unauthorized?: {
+      path: string;
+      meta?: Record<string, unknown>;
+    };
+    projectAuthPaths?: string[];
+  };
+  const createAuthTestSiteData = ({
+    securePage = "protected",
+    unauthorized,
+    projectAuthPaths,
+  }: AuthTestSiteOptions = {}) => {
+    const pages = [createAuthPage("home", "Home", "", "root-home")];
+    const instances = [createBodyInstance("root-home", "Home content")];
+
+    if (securePage !== "none") {
+      pages.push(
+        createAuthPage(
+          "secure",
+          "Secure",
+          "/secure",
+          "root-secure",
+          securePage === "protected" ? { auth: basicPageAuth } : {}
+        )
+      );
+      instances.push(createBodyInstance("root-secure", "Secret content"));
+    }
+
+    if (unauthorized !== undefined) {
+      pages.push(
+        createAuthPage(
+          "unauthorized",
+          "Unauthorized",
+          unauthorized.path,
+          "root-401",
+          unauthorized.meta ?? { status: "401" }
+        )
+      );
+      instances.push(createBodyInstance("root-401", "Custom 401 content"));
+    }
+
+    return createSiteData({
+      pageMeta:
+        projectAuthPaths === undefined
+          ? undefined
+          : createProjectAuthMeta(projectAuthPaths),
+      pages,
+      instances,
+    });
+  };
+
+  const buildAndRequestAuthRoute = async ({
+    template,
+    requests,
+  }: {
+    template: "defaults" | "react-router";
+    requests: Array<{
+      path: string;
+      headers?: Record<string, string>;
+    }>;
+  }) => {
+    if (template === "react-router") {
+      await linkPackagedPreviewDependencies();
+      await runGeneratedCommand("react-router", ["build"]);
+    } else {
+      await symlink(join(originalCwd, "node_modules"), "node_modules", "dir");
+      const viteConfig = await readFile("vite.config.ts", "utf8");
+      await writeFile(
+        "vite.config.ts",
+        viteConfig
+          .replaceAll(
+            'conditions: ["browser", "development|production"]',
+            'conditions: ["webstudio", "browser", "development|production"]'
+          )
+          .replaceAll(
+            'conditions: ["node", "development|production"]',
+            'conditions: ["webstudio", "node", "development|production"]'
+          )
+      );
+      await runGeneratedCommand("remix", ["vite:build"]);
+    }
+
+    const serverEntry = pathToFileURL(
+      join(tempDir, "build/server/index.js")
+    ).href;
+    const handlerPackage =
+      template === "react-router"
+        ? "react-router"
+        : "@remix-run/server-runtime";
+    const runner = `
+      import { createRequestHandler } from ${JSON.stringify(handlerPackage)};
+      const serverBuild = await import(${JSON.stringify(serverEntry)});
+      const handleRequest = createRequestHandler(serverBuild, "production");
+      const responses = [];
+      for (const { path, headers } of ${JSON.stringify(requests)}) {
+        const response = await handleRequest(
+          new Request(new URL(path, "https://custom.example"), {
+            headers: { host: "custom.example", ...headers },
+          }),
+          { EXCLUDE_FROM_SEARCH: false }
+        );
+        responses.push({
+          status: response.status,
+          contentType: response.headers.get("Content-Type"),
+          wwwAuthenticate: response.headers.get("WWW-Authenticate"),
+          cacheControl: response.headers.get("Cache-Control"),
+          html: await response.text(),
+        });
+      }
+      process.stdout.write(JSON.stringify(responses));
+    `;
+    const { stdout } = await execFileAsync(
+      process.execPath,
+      [
+        "--import",
+        pathToFileURL(
+          join(originalCwd, "../../node_modules/tsx/dist/loader.mjs")
+        ).href,
+        "--import",
+        pathToFileURL(
+          join(originalCwd, "../../scripts/register-react-global.ts")
+        ).href,
+        "--input-type=module",
+        "-e",
+        runner,
+      ],
+      {
+        cwd: tempDir,
+        env: { ...process.env, NODE_OPTIONS: "--conditions=webstudio" },
+      }
+    );
+    return JSON.parse(stdout) as Array<{
+      status: number;
+      contentType: string | null;
+      wwwAuthenticate: string | null;
+      cacheControl: string | null;
+      html: string;
+    }>;
+  };
+
+  test.each(["defaults", "react-router"] as const)(
+    "renders configured custom 401 page when basic auth is missing or canceled (%s)",
+    async (template) => {
+      await writeSiteData(
+        createAuthTestSiteData({ unauthorized: { path: "/401" } })
+      );
+
+      await prebuild({ assets: false, template: [template] });
+      const [missingAuthResponse, wrongAuthResponse, authorizedResponse] =
+        await buildAndRequestAuthRoute({
+          template,
+          requests: [
+            { path: "/secure" },
+            {
+              path: "/secure",
+              headers: { authorization: `Basic ${btoa("me:wrong")}` },
+            },
+            {
+              path: "/secure",
+              headers: { authorization: `Basic ${btoa("me:secret")}` },
+            },
+          ],
+        });
+
+      for (const unauthorizedResponse of [
+        missingAuthResponse,
+        wrongAuthResponse,
+      ]) {
+        expect(unauthorizedResponse?.status).toBe(401);
+        expect(unauthorizedResponse?.contentType).toContain("text/html");
+        expect(unauthorizedResponse?.wwwAuthenticate).toBe(
+          'Basic realm="Webstudio"'
+        );
+        expect(unauthorizedResponse?.cacheControl).toBe("private, no-store");
+        expect(unauthorizedResponse?.html).toContain("Custom 401 content");
+        expect(unauthorizedResponse?.html).not.toContain("Secret content");
+        expect(unauthorizedResponse?.html).not.toContain(
+          "Unhandled Thrown Response"
+        );
+      }
+
+      expect(authorizedResponse?.status).toBe(200);
+      expect(authorizedResponse?.cacheControl).toBe("private, no-store");
+      expect(authorizedResponse?.html).toContain("Secret content");
+      expect(authorizedResponse?.html).not.toContain("Custom 401 content");
+    },
+    60_000
+  );
+
+  test("falls back cleanly to thrown 401 response when no public custom 401 page is configured", async () => {
+    await writeSiteData(createAuthTestSiteData());
+
+    await prebuild({ assets: false, template: ["react-router"] });
+    const [result] = await buildAndRequestAuthRoute({
+      template: "react-router",
+      requests: [{ path: "/secure" }],
+    });
+    expect(result?.status).toBe(401);
+    expect(result?.wwwAuthenticate).toBe('Basic realm="Webstudio"');
+    expect(result?.cacheControl).toBe("private, no-store");
+    expect(result?.html).not.toContain("Secret content");
+  }, 60_000);
+
+  type UnauthorizedSelectionCase = {
+    name: string;
+    site: AuthTestSiteOptions;
+    expectedClient: string;
+    expectedServer: string;
+  };
+
+  const unauthorizedSelectionCases: UnauthorizedSelectionCase[] = [
+    {
+      name: "ignores 401 page with page-level auth",
+      site: {
+        unauthorized: {
+          path: "/401",
+          meta: { status: "401", auth: basicPageAuth },
+        },
+      },
+      expectedClient: "= undefined;",
+      expectedServer: "= undefined;",
+    },
+    {
+      name: "ignores 401 page covered by project-level wildcard auth",
+      site: {
+        securePage: "public",
+        projectAuthPaths: ["/*"],
+        unauthorized: { path: "/401" },
+      },
+      expectedClient: "= undefined;",
+      expectedServer: "= undefined;",
+    },
+    {
+      name: "ignores dynamic 401 page routes",
+      site: {
+        projectAuthPaths: ["/private/secret"],
+        unauthorized: { path: "/private/:id" },
+      },
+      expectedClient: "= undefined;",
+      expectedServer: "= undefined;",
+    },
+    {
+      name: "omits 401 wiring when no auth routes exist",
+      site: {
+        securePage: "none",
+        unauthorized: { path: "/401" },
+      },
+      expectedClient: "= undefined;",
+      expectedServer: "= undefined;",
+    },
+    {
+      name: "selects static public HTML 401 page with trimmed status when auth exists",
+      site: {
+        unauthorized: { path: "/401", meta: { status: " 401 " } },
+      },
+      expectedClient: 'from "./[401]._index"',
+      expectedServer: 'from "./[401]._index.server"',
+    },
+  ];
+
+  test.each(unauthorizedSelectionCases)(
+    "401 page selection: $name",
+    async ({ site, expectedClient, expectedServer }) => {
+      await writeSiteData(createAuthTestSiteData(site));
+      await prebuild({ assets: false, template: ["react-router"] });
+
+      await expect(
+        readFile("app/__generated__/$resources.unauthorized.ts", "utf8")
+      ).resolves.toContain(expectedClient);
+      await expect(
+        readFile("app/__generated__/$resources.unauthorized.server.ts", "utf8")
+      ).resolves.toContain(expectedServer);
+    }
+  );
+
+  test("omits unused unauthorized modules in SSG builds", async () => {
+    await writeSiteData(
+      createAuthTestSiteData({ unauthorized: { path: "/401" } })
+    );
+    await prebuild({ assets: false, template: ["ssg"] });
+
+    for (const file of [
+      "app/__generated__/$resources.unauthorized.ts",
+      "app/__generated__/$resources.unauthorized.tsx",
+      "app/__generated__/$resources.unauthorized.server.ts",
+    ]) {
+      await expect(stat(file)).rejects.toMatchObject({ code: "ENOENT" });
+    }
+  });
+
   test("omits the default canonical from a 404 response", async () => {
     await writeSiteData(
       createSiteData({
@@ -3062,6 +3399,322 @@ sitemap.map((page) => page.path);`
     );
     expect(responses.map(({ status }) => status)).toEqual([200, 404, 404]);
     expect(canonicals.map((links) => links.length)).toEqual([1, 0, 0]);
+  }, 60_000);
+
+  test.each(["defaults", "react-router"] as const)(
+    "strips query parameters from canonical and og:url while preserving query data (%s)",
+    async (template) => {
+      const system = encodeDataSourceVariable(SYSTEM_VARIABLE_ID);
+      await writeSiteData(
+        createSiteData({
+          pages: [
+            {
+              id: "home",
+              name: "Home",
+              title: "Home",
+              path: "",
+              rootInstanceId: "root",
+              meta: {},
+            },
+          ],
+          instances: [
+            [
+              "root",
+              {
+                id: "root",
+                component: elementComponent,
+                tag: "body",
+                children: [{ type: "id", value: "home-copy" }],
+              },
+            ],
+            [
+              "home-copy",
+              {
+                id: "home-copy",
+                component: elementComponent,
+                tag: "p",
+                children: [
+                  {
+                    type: "expression",
+                    value: `"search:" + ${system}.search.q`,
+                  },
+                ],
+              },
+            ],
+          ],
+          dataSources: [
+            [
+              SYSTEM_VARIABLE_ID,
+              { id: SYSTEM_VARIABLE_ID, name: "system", type: "parameter" },
+            ],
+          ],
+        })
+      );
+      await prebuild({ assets: false, template: [template] });
+      if (template === "react-router") {
+        await linkPackagedPreviewDependencies();
+        await runGeneratedCommand("react-router", ["build"]);
+      } else {
+        await symlink(join(originalCwd, "node_modules"), "node_modules", "dir");
+        const viteConfig = await readFile("vite.config.ts", "utf8");
+        await writeFile(
+          "vite.config.ts",
+          viteConfig
+            .replaceAll(
+              'conditions: ["browser", "development|production"]',
+              'conditions: ["webstudio", "browser", "development|production"]'
+            )
+            .replaceAll(
+              'conditions: ["node", "development|production"]',
+              'conditions: ["webstudio", "node", "development|production"]'
+            )
+        );
+        await runGeneratedCommand("remix", ["vite:build"]);
+      }
+
+      const serverEntry = pathToFileURL(
+        join(tempDir, "build/server/index.js")
+      ).href;
+      const handlerPackage =
+        template === "react-router"
+          ? "react-router"
+          : "@remix-run/server-runtime";
+      const runner = `
+          import { createRequestHandler } from ${JSON.stringify(handlerPackage)};
+          const serverBuild = await import(${JSON.stringify(serverEntry)});
+          const handleRequest = createRequestHandler(serverBuild, "production");
+          const responses = [];
+          for (const path of ["/?gclid=test&q=home"]) {
+            const response = await handleRequest(
+              new Request(
+                new URL(path, "https://example.com"),
+                { headers: { host: "example.com" } }
+              ),
+              { EXCLUDE_FROM_SEARCH: false }
+            );
+            responses.push({ status: response.status, html: await response.text() });
+          }
+          process.stdout.write(JSON.stringify(responses));
+        `;
+      const { stdout } = await execFileAsync(
+        process.execPath,
+        [
+          "--import",
+          pathToFileURL(
+            join(originalCwd, "../../node_modules/tsx/dist/loader.mjs")
+          ).href,
+          "--import",
+          pathToFileURL(
+            join(originalCwd, "../../scripts/register-react-global.ts")
+          ).href,
+          "--input-type=module",
+          "-e",
+          runner,
+        ],
+        {
+          cwd: tempDir,
+          env: { ...process.env, NODE_OPTIONS: "--conditions=webstudio" },
+        }
+      );
+      const responses = JSON.parse(stdout) as {
+        status: number;
+        html: string;
+      }[];
+      const parsed = responses.map(({ html }) => parseHtml(html));
+      const ogUrls = parsed.map((document) =>
+        findElementsByTagName(document, "meta")
+          .filter((meta) =>
+            meta.attrs.some(
+              ({ name, value }) => name === "property" && value === "og:url"
+            )
+          )
+          .map(
+            (meta) => meta.attrs.find(({ name }) => name === "content")?.value
+          )
+      );
+      const canonicalHrefs = parsed.map((document) =>
+        findElementsByTagName(document, "link")
+          .filter((link) =>
+            link.attrs.some(
+              ({ name, value }) => name === "rel" && value === "canonical"
+            )
+          )
+          .map((link) => link.attrs.find(({ name }) => name === "href")?.value)
+      );
+      const bodyTexts = parsed.map((document) =>
+        findElementsByTagName(document, "p").map(getTextContent).join("")
+      );
+
+      expect(responses.map(({ status }) => status)).toEqual([200]);
+      expect(ogUrls).toEqual([["https://example.com/"]]);
+      if (template === "defaults") {
+        expect(canonicalHrefs).toEqual([["https://example.com/"]]);
+      }
+      expect(bodyTexts).toEqual(["search:home"]);
+    },
+    60_000
+  );
+
+  test("replaces the default canonical link when a Head Slot defines one", async () => {
+    await writeSiteData(
+      createSiteData({
+        pages: [
+          {
+            id: "home",
+            name: "Home",
+            title: "Home",
+            path: "",
+            rootInstanceId: "home-root",
+            meta: {},
+          },
+          {
+            id: "custom",
+            name: "Custom",
+            title: "Custom",
+            path: "/custom",
+            rootInstanceId: "custom-root",
+            meta: {},
+          },
+        ],
+        instances: [
+          [
+            "home-root",
+            {
+              id: "home-root",
+              component: elementComponent,
+              tag: "body",
+              children: [{ type: "text", value: "Home" }],
+            },
+          ],
+          [
+            "custom-root",
+            {
+              id: "custom-root",
+              component: elementComponent,
+              tag: "body",
+              children: [
+                { type: "id", value: "head-slot" },
+                { type: "text", value: "Custom" },
+              ],
+            },
+          ],
+          [
+            "head-slot",
+            {
+              id: "head-slot",
+              component: "HeadSlot",
+              children: [{ type: "id", value: "head-canonical" }],
+            },
+          ],
+          [
+            "head-canonical",
+            {
+              id: "head-canonical",
+              component: "HeadLink",
+              children: [],
+            },
+          ],
+        ],
+        props: [
+          [
+            "head-canonical-rel",
+            {
+              id: "head-canonical-rel",
+              instanceId: "head-canonical",
+              name: "rel",
+              type: "string",
+              value: "canonical",
+            },
+          ],
+          [
+            "head-canonical-href",
+            {
+              id: "head-canonical-href",
+              instanceId: "head-canonical",
+              name: "href",
+              type: "string",
+              value: "https://custom.example/canonical",
+            },
+          ],
+        ],
+      })
+    );
+    await prebuild({ assets: false, template: ["defaults"] });
+    await symlink(join(originalCwd, "node_modules"), "node_modules", "dir");
+    const viteConfig = await readFile("vite.config.ts", "utf8");
+    await writeFile(
+      "vite.config.ts",
+      viteConfig
+        .replaceAll(
+          'conditions: ["browser", "development|production"]',
+          'conditions: ["webstudio", "browser", "development|production"]'
+        )
+        .replaceAll(
+          'conditions: ["node", "development|production"]',
+          'conditions: ["webstudio", "node", "development|production"]'
+        )
+    );
+    await runGeneratedCommand("remix", ["vite:build"]);
+
+    const serverEntry = pathToFileURL(
+      join(tempDir, "build/server/index.js")
+    ).href;
+    const runner = `
+      import { createRequestHandler } from "@remix-run/server-runtime";
+      const serverBuild = await import(${JSON.stringify(serverEntry)});
+      const handleRequest = createRequestHandler(serverBuild, "production");
+      const responses = [];
+      for (const path of ["/custom?gclid=test", "/?gclid=test"]) {
+        const response = await handleRequest(
+          new Request(
+            new URL(path, "https://example.com"),
+            { headers: { host: "example.com" } }
+          ),
+          { EXCLUDE_FROM_SEARCH: false }
+        );
+        responses.push({ status: response.status, html: await response.text() });
+      }
+      process.stdout.write(JSON.stringify(responses));
+    `;
+    const { stdout } = await execFileAsync(
+      process.execPath,
+      [
+        "--import",
+        pathToFileURL(
+          join(originalCwd, "../../node_modules/tsx/dist/loader.mjs")
+        ).href,
+        "--import",
+        pathToFileURL(
+          join(originalCwd, "../../scripts/register-react-global.ts")
+        ).href,
+        "--input-type=module",
+        "-e",
+        runner,
+      ],
+      {
+        cwd: tempDir,
+        env: { ...process.env, NODE_OPTIONS: "--conditions=webstudio" },
+      }
+    );
+    const responses = JSON.parse(stdout) as {
+      status: number;
+      html: string;
+    }[];
+    const canonicalHrefs = responses.map(({ html }) =>
+      findElementsByTagName(parseHtml(html), "link")
+        .filter((link) =>
+          link.attrs.some(
+            ({ name, value }) => name === "rel" && value === "canonical"
+          )
+        )
+        .map((link) => link.attrs.find(({ name }) => name === "href")?.value)
+    );
+
+    expect(responses.map(({ status }) => status)).toEqual([200, 200]);
+    expect(canonicalHrefs).toEqual([
+      ["https://custom.example/canonical"],
+      ["https://example.com/"],
+    ]);
   }, 60_000);
 
   test("builds a generated dynamic route with the packaged React Router SDK", async () => {
@@ -8409,6 +9062,60 @@ export const createManagedFormResourceFetch = () => {
     await expect(
       readFile("app/__generated__/[about]._index.tsx", "utf8")
     ).resolves.not.toContain("CustomCode");
+  });
+
+  test("rejects invalid project custom code before touching generated files and allows preview mode", async () => {
+    let lastValidIndex = "";
+    for (const [code, expectedSnippet] of [
+      [
+        '<style>.card { color: red; &:hover { color: blue; } } @supports (selector(:has(a))) { a { color: blue; } } @import url("https://example.com/a.css");</style><template><p>First<p>Second</template>',
+        "CustomCode",
+      ],
+      ["<style>body { color }</style>", "body { color }"],
+      ["<script>const x = ;</script>", "const x = ;"],
+      ["body { color: red; }", "body { color: red; }"],
+    ]) {
+      await writeSiteData(createSiteData({ pageMeta: { code } }));
+      await prebuild({ assets: false, template: ["defaults"] });
+      lastValidIndex = await readFile("app/__generated__/_index.tsx", "utf8");
+      expect(lastValidIndex).toContain(expectedSnippet);
+    }
+
+    await writeSiteData(
+      createSiteData({ pageMeta: { code: "<style>body { color: red; }" } })
+    );
+    const malformedHtmlError = await prebuild({
+      assets: false,
+      template: ["defaults"],
+    }).catch((error: unknown) => error);
+    expect(malformedHtmlError).toBeInstanceOf(PrePublishAuditError);
+    expect(malformedHtmlError).toMatchObject({
+      code: "project-custom-code",
+      message: "Cannot publish: Entered HTML has a validation error.",
+      findings: [
+        {
+          ruleId: "project-custom-code",
+          severity: "error",
+          message: "Entered HTML has a validation error.",
+          location: {},
+        },
+      ],
+    });
+
+    // Existing generated files must remain untouched when prebuild rejects early.
+    await expect(
+      readFile("app/__generated__/_index.tsx", "utf8")
+    ).resolves.toBe(lastValidIndex);
+
+    // Local preview mode must not be blocked by publish custom-code validation.
+    await prebuild({
+      assets: false,
+      template: ["defaults"],
+      previewIdentity: true,
+    });
+    await expect(
+      readFile("app/__generated__/_index.tsx", "utf8")
+    ).resolves.toContain('<Style>{"body { color: red; }"}</Style>');
   });
 
   test(
